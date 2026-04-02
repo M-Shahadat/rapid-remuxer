@@ -9,8 +9,13 @@ def srt_to_vtt(srt_content):
 
 def multiplex_soft_subs(video_path, srt_path, output_filename="localized_video.mp4"):
     """Injects SRT file into an MP4 container, force stream mapping."""
+    
+    # ENVIRONMENT ROUTER: Use local binary if it exists, otherwise use global system binary
+    ffmpeg_cmd = './ffmpeg' if os.path.exists('./ffmpeg') else 'ffmpeg'
+    
     command = [
-        './ffmpeg',           
+        # './ffmpeg',           
+        ffmpeg_cmd,
         '-y',                 
         '-i', video_path,     
         '-i', srt_path,       
