@@ -1,0 +1,6 @@
+venv/
+ffmpeg
+*.mp4
+*.srt
+.DS_Store
+__pycache__/
