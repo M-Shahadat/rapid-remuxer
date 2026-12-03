@@ -1,115 +1,179 @@
+"""Rapid Remuxer: attach soft subtitle tracks to a video without re-encoding."""
+
+from __future__ import annotations
+
+import re
+import tempfile
+from pathlib import Path
+
 import streamlit as st
-import subprocess
-import os
 
-def srt_to_vtt(srt_content):
-    """SRT to WebVTT"""
-    srt_string = srt_content.decode('utf-8')
-    return "WEBVTT\n\n" + srt_string.replace(',', '.')
+from remux import (
+    DEFAULT_LANGUAGE,
+    LANGUAGES,
+    SUBTITLE_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    RemuxError,
+    SubtitleTrack,
+    output_filename,
+    remux,
+)
 
-def multiplex_soft_subs(video_path, srt_path, output_filename="localized_video.mp4"):
-    """Injects SRT file into an MP4 container, force stream mapping."""
-    
-    # ENVIRONMENT ROUTER: Use local binary if it exists, otherwise use global system binary
-    ffmpeg_cmd = './ffmpeg' if os.path.exists('./ffmpeg') else 'ffmpeg'
-    
-    command = [
-        # './ffmpeg',           
-        ffmpeg_cmd,
-        '-y',                 
-        '-i', video_path,     
-        '-i', srt_path,       
-        '-map', '0:v',        
-        '-map', '0:a?',       
-        '-map', '1:s',        
-        '-c:v', 'copy',       
-        '-c:a', 'copy',       
-        '-c:s', 'mov_text',
-        '-metadata:s:s:0', 'language=eng',     
-        '-metadata:s:s:0', 'handler_name=English',
-        '-disposition:s:0', 'default+forced', 
-        output_filename       
-    ]
-    result = subprocess.run(command, capture_output=True, text=True)
-    if result.returncode != 0:
-        raise Exception(f"FFmpeg Error: {result.stderr}")
-    return output_filename
+CUE_STYLE = """
+<style>
+    video::cue {
+        background: transparent !important;
+        color: #ffffff;
+        font-family: "Trebuchet MS", "Lucida Grande", sans-serif;
+        font-size: 2.8rem;
+        font-weight: bold;
+        text-shadow:
+            2px 2px 0 #000,
+            -2px -2px 0 #000,
+            2px -2px 0 #000,
+            -2px 2px 0 #000,
+            0px 2px 4px rgba(0, 0, 0, 0.8);
+    }
+</style>
+"""
 
-# --- UI ---
+# SRT uses a comma before the milliseconds, WebVTT uses a dot. Only timestamps
+# are rewritten, so commas inside the dialogue survive.
+_SRT_TIMESTAMP = re.compile(r"(\d{2}:\d{2}:\d{2}),(\d{3})")
+
+
+def decode_subtitle(raw: bytes) -> str:
+    """Decode subtitle bytes, falling back to Latin-1 for non-UTF-8 files."""
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
+
+
+def to_webvtt(raw: bytes, filename: str) -> str:
+    """Return WebVTT text the browser's `<track>` element can display."""
+    text = decode_subtitle(raw)
+    if filename.lower().endswith(".vtt"):
+        return text
+    return "WEBVTT\n\n" + _SRT_TIMESTAMP.sub(r"\1.\2", text)
+
+
+def language_label(filename: str) -> str:
+    """Guess the language from the filename, e.g. `movie.spanish.srt`."""
+    lowered = filename.lower()
+    for name in LANGUAGES:
+        if name.lower() in lowered or f".{LANGUAGES[name]}." in lowered:
+            return name
+    return DEFAULT_LANGUAGE
+
+
 st.set_page_config(page_title="Rapid Remuxer", page_icon="⚡")
 st.title("Rapid Remuxer")
-st.write("Instant Remuxing and Multiplexing soft subtitles over videos directly in your browser.")
+st.write(
+    "Add soft subtitle tracks to a video in seconds. Streams are copied, "
+    "never re-encoded, so quality stays identical."
+)
 
+if "download" not in st.session_state:
+    st.session_state.download = None
 
-if 'final_video_bytes' not in st.session_state:
-    st.session_state.final_video_bytes = None
+uploaded_video = st.file_uploader(
+    f"1. Upload video ({', '.join(VIDEO_EXTENSIONS).upper()})",
+    type=list(VIDEO_EXTENSIONS),
+)
+uploaded_subtitles = st.file_uploader(
+    f"2. Upload subtitles ({', '.join(SUBTITLE_EXTENSIONS).upper()}) — one file per language",
+    type=list(SUBTITLE_EXTENSIONS),
+    accept_multiple_files=True,
+)
 
-uploaded_video = st.file_uploader("1. Upload Video (MP4)", type=["mp4"])
-uploaded_srt = st.file_uploader("2. Upload Subtitle File (.srt)", type=["srt"])
+if uploaded_video and uploaded_subtitles:
+    st.subheader("Subtitle tracks")
+    st.caption("The first track is marked as the default in the output file.")
 
-if uploaded_video and uploaded_srt:
-    
-    st.subheader("Browser View")
-    
-    st.markdown("""
-    <style>
-        video::cue {
-            background: transparent !important;
-            color: #ffffff;
-            font-family: "Trebuchet MS", "Lucida Grande", sans-serif;
-            font-size: 2.8rem;
-            font-weight: bold;
-            text-shadow: 
-                2px 2px 0 #000, 
-                -2px -2px 0 #000, 
-                2px -2px 0 #000, 
-                -2px 2px 0 #000,
-                0px 2px 4px rgba(0,0,0,0.8);
-        }
-    </style>
-    """, unsafe_allow_html=True)
-    
-    vtt_data = srt_to_vtt(uploaded_srt.getvalue())
-    
-    st.video(
-        uploaded_video, 
-        format="video/mp4", 
-        subtitles={"Custom Subs": vtt_data}
-    )
-    
-    st.divider()
-    st.subheader("Export File")
-    
-    # Button
-    if st.button("Process & Remux Video"):
-        with st.spinner("Remuxing with FFmpeg..."):
-            temp_video = "temp_input.mp4"
-            temp_srt = "temp_subs.srt"
-            
-            with open(temp_video, "wb") as v_file:
-                v_file.write(uploaded_video.getbuffer())
-            with open(temp_srt, "wb") as s_file:
-                s_file.write(uploaded_srt.getbuffer())
-                
-            try:
-                final_file = multiplex_soft_subs(temp_video, temp_srt)
-                
-                with open(final_file, "rb") as final:
-                    st.session_state.final_video_bytes = final.read()
-                
-                os.remove(temp_video)
-                os.remove(temp_srt)
-                os.remove(final_file)
-                
-                st.success("Remuxing complete! File is ready for download.")
-                
-            except Exception as e:
-                st.error(str(e))
-
-    if st.session_state.final_video_bytes is not None:
-        st.download_button(
-            label="Download Multiplexed Video",
-            data=st.session_state.final_video_bytes,
-            file_name="localized_video.mp4",
-            mime="video/mp4"
+    selections: list[tuple[str, bool]] = []
+    for index, subtitle in enumerate(uploaded_subtitles):
+        name_column, language_column, forced_column = st.columns([3, 2, 1])
+        name_column.text_input(
+            "File",
+            value=subtitle.name,
+            disabled=True,
+            key=f"name_{index}",
+            label_visibility="collapsed" if index else "visible",
         )
+        language = language_column.selectbox(
+            "Language",
+            options=list(LANGUAGES),
+            index=list(LANGUAGES).index(language_label(subtitle.name)),
+            key=f"language_{index}",
+            label_visibility="collapsed" if index else "visible",
+        )
+        forced = forced_column.checkbox(
+            "Forced",
+            key=f"forced_{index}",
+            label_visibility="visible" if index == 0 else "collapsed",
+        )
+        selections.append((language, forced))
+
+    st.divider()
+    st.subheader("Browser preview")
+    st.markdown(CUE_STYLE, unsafe_allow_html=True)
+    st.video(
+        uploaded_video,
+        format="video/mp4",
+        subtitles={
+            f"{language} — {subtitle.name}": to_webvtt(subtitle.getvalue(), subtitle.name)
+            for subtitle, (language, _) in zip(uploaded_subtitles, selections)
+        },
+    )
+
+    st.divider()
+    st.subheader("Export")
+
+    if st.button("Process & remux video", type="primary"):
+        progress_bar = st.progress(0.0, text="Starting FFmpeg…")
+
+        # A per-run temporary directory keeps concurrent users isolated.
+        with tempfile.TemporaryDirectory(prefix="rapid-remux-") as workspace_name:
+            workspace = Path(workspace_name)
+            video_path = workspace / f"input{Path(uploaded_video.name).suffix}"
+            video_path.write_bytes(uploaded_video.getbuffer())
+
+            tracks: list[SubtitleTrack] = []
+            for index, (subtitle, (language, forced)) in enumerate(
+                zip(uploaded_subtitles, selections)
+            ):
+                subtitle_path = workspace / f"track_{index}{Path(subtitle.name).suffix}"
+                subtitle_path.write_bytes(subtitle.getbuffer())
+                tracks.append(
+                    SubtitleTrack(path=subtitle_path, language_name=language, forced=forced)
+                )
+
+            download_name = output_filename(uploaded_video.name)
+            output_path = workspace / download_name
+
+            try:
+                remux(
+                    video_path,
+                    tracks,
+                    output_path,
+                    on_progress=lambda fraction: progress_bar.progress(
+                        fraction, text=f"Remuxing… {fraction:.0%}"
+                    ),
+                )
+                st.session_state.download = (download_name, output_path.read_bytes())
+                progress_bar.empty()
+                st.success(f"Done. {len(tracks)} subtitle track(s) added.")
+            except RemuxError as error:
+                progress_bar.empty()
+                st.session_state.download = None
+                st.error(str(error))
+
+if st.session_state.download:
+    download_name, video_bytes = st.session_state.download
+    st.download_button(
+        label=f"Download {download_name}",
+        data=video_bytes,
+        file_name=download_name,
+        mime="video/mp4",
+    )
